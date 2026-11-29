@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use super::theme;
 use crate::auth::session::SessionExpired;
 use crate::clients::{self, JxEnv};
 use crate::log::Log;
@@ -39,6 +40,22 @@ impl Client {
             Client::Osrs => "Official client, via Wine",
         }
     }
+
+    fn monogram(self) -> &'static str {
+        match self {
+            Client::RuneLite => "RL",
+            Client::Rs3 => "RS3",
+            Client::Osrs => "OS",
+        }
+    }
+
+    fn badge(self) -> theme::Badge {
+        match self {
+            Client::RuneLite => theme::Badge::Blue,
+            Client::Rs3 => theme::Badge::Gold,
+            Client::Osrs => theme::Badge::Green,
+        }
+    }
 }
 
 /// Messages from worker threads back to the UI.
@@ -59,10 +76,13 @@ pub struct App {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     show_settings: bool,
+    /// Whether the full log is expanded above the status bar.
+    show_log: bool,
 }
 
 impl App {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
         let log = Log::new();
 
         let session = match Session::load() {
@@ -99,6 +119,7 @@ impl App {
             tx,
             rx,
             show_settings: false,
+            show_log: false,
         }
     }
 
@@ -300,206 +321,417 @@ impl eframe::App for App {
         self.drain_events();
 
         let ctx = ui.ctx().clone();
+        let p = theme::palette(ui);
 
         // Downloads update the log from a worker thread; keep repainting while they run.
         if self.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        egui::Panel::top("account").show(ui, |ui| {
-            ui.add_space(6.0);
-            self.account_bar(ui, &ctx);
-            ui.add_space(6.0);
-        });
+        egui::Panel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
+            )
+            .show(ui, |ui| self.header(ui, &ctx));
 
-        egui::Panel::bottom("log")
-            .resizable(true)
-            .default_size(160.0)
-            .show(ui, |ui| self.log_pane(ui));
+        // The first bottom panel added sits lowest, so the status bar goes in before the
+        // log it expands into.
+        egui::Panel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::symmetric(18, 8)),
+            )
+            .show(ui, |ui| self.status_bar(ui));
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.show_settings {
-                self.settings_pane(ui);
-            } else {
-                self.client_tiles(ui, &ctx);
-            }
-        });
+        if self.show_log {
+            egui::Panel::bottom("log")
+                .resizable(true)
+                .default_size(170.0)
+                .min_size(80.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.sunken)
+                        .inner_margin(egui::Margin::symmetric(18, 10)),
+                )
+                .show(ui, |ui| self.log_pane(ui));
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(egui::Margin::symmetric(18, 16)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.show_settings {
+                            self.settings_pane(ui);
+                        } else {
+                            self.home(ui, &ctx);
+                        }
+                    });
+            });
     }
 }
 
 impl App {
-    fn account_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| match &self.session {
-            Some(session) => {
-                let names = session.account.character_names();
-                if let Some(account_name) = &session.account_name {
-                    ui.strong(account_name.clone());
-                    ui.separator();
-                }
-                ui.label("Character:");
+    /// Product name on the left; the account and window-level actions on the right.
+    fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = theme::palette(ui);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    egui::RichText::new("rsclient")
+                        .text_style(theme::title_style())
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(
+                    egui::RichText::new("RuneScape launcher for Linux")
+                        .small()
+                        .weak(),
+                );
+            });
 
-                let selected = self
-                    .selected_character
-                    .clone()
-                    .unwrap_or_else(|| "—".to_string());
-                egui::ComboBox::from_id_salt("character")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for name in &names {
-                            ui.selectable_value(
-                                &mut self.selected_character,
-                                Some(name.clone()),
-                                name,
-                            );
-                        }
-                    });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Right-to-left: the first widget added is the rightmost.
+                ui.toggle_value(&mut self.show_settings, "⚙ Settings")
+                    .on_hover_text("Launcher settings");
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(session) = &self.session {
+                    let account = session
+                        .account_name
+                        .clone()
+                        .or_else(|| self.selected_character.clone())
+                        .unwrap_or_else(|| "Signed in".to_string());
+
                     if ui
                         .add_enabled(!self.is_busy(), egui::Button::new("Sign out"))
                         .clicked()
                     {
                         self.sign_out(ctx);
                     }
-                    if ui
-                        .add_enabled(!self.is_busy(), egui::Button::new("Refresh"))
-                        .on_hover_text("Re-read the character list and check the session")
-                        .clicked()
-                    {
-                        self.refresh_characters(ctx);
-                    }
-                    ui.toggle_value(&mut self.show_settings, "Settings");
-                });
-            }
-            None => {
-                ui.label("Not signed in");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.is_busy(),
-                            egui::Button::new("Sign in with a Jagex account"),
-                        )
-                        .clicked()
-                    {
-                        self.sign_in(ctx);
-                    }
-                    ui.toggle_value(&mut self.show_settings, "Settings");
-                });
-            }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(&account).strong().color(p.text));
+                    theme::avatar(ui, &account);
+                }
+            });
         });
     }
 
-    fn client_tiles(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let ready = self.session.is_some() && self.selected_character.is_some() && !self.is_busy();
-
-        ui.add_space(8.0);
-        for which in Client::ALL {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.heading(which.title());
-                        ui.small(which.subtitle());
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                ready,
-                                egui::Button::new("  Play  ").min_size(egui::vec2(80.0, 32.0)),
-                            )
-                            .clicked()
-                        {
-                            self.launch(ctx, which);
-                        }
-                    });
-                });
-            });
-            ui.add_space(8.0);
+    /// The main view: who you are playing as, then one card per client.
+    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.session.is_some() {
+            self.character_picker(ui, ctx);
+        } else {
+            self.welcome(ui, ctx);
         }
 
-        if self.session.is_none() {
-            ui.label("Sign in to play.");
+        ui.add_space(18.0);
+        theme::section_label(ui, "Games");
+        ui.add_space(2.0);
+
+        let ready = self.session.is_some() && self.selected_character.is_some() && !self.is_busy();
+        for which in Client::ALL {
+            self.client_card(ui, ctx, which, ready);
+            ui.add_space(4.0);
         }
     }
 
+    fn character_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let names = self
+            .session
+            .as_ref()
+            .map(|s| s.account.character_names())
+            .unwrap_or_default();
+
+        theme::section_label(ui, "Playing as");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let selected = self
+                .selected_character
+                .clone()
+                .unwrap_or_else(|| "—".to_string());
+            egui::ComboBox::from_id_salt("character")
+                .selected_text(egui::RichText::new(selected).strong())
+                .show_ui(ui, |ui| {
+                    for name in &names {
+                        ui.selectable_value(&mut self.selected_character, Some(name.clone()), name);
+                    }
+                });
+
+            if ui
+                .add_enabled(!self.is_busy(), egui::Button::new("⟳"))
+                .on_hover_text("Re-read the character list and check the session")
+                .clicked()
+            {
+                self.refresh_characters(ctx);
+            }
+
+            let count = match names.len() {
+                1 => "1 character on this account".to_string(),
+                n => format!("{n} characters on this account"),
+            };
+            ui.label(egui::RichText::new(count).small().weak());
+        });
+    }
+
+    /// Shown in place of the character picker until the user signs in.
+    fn welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = theme::palette(ui);
+        theme::card(p)
+            .inner_margin(egui::Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Welcome").heading().color(p.text));
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Sign in with your Jagex account to pick a character and play. \
+                         You sign in on Jagex's own page, and your session is kept only \
+                         on this computer.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(10.0);
+                if ui
+                    .add_enabled(
+                        !self.is_busy(),
+                        theme::primary_button(p, "Sign in with Jagex")
+                            .min_size(egui::vec2(0.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    self.sign_in(ctx);
+                }
+            });
+    }
+
+    fn client_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, which: Client, ready: bool) {
+        let p = theme::palette(ui);
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::badge(ui, which.badge(), which.monogram());
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(which.title())
+                            .text_style(theme::title_style())
+                            .color(p.text),
+                    );
+                    ui.label(egui::RichText::new(which.subtitle()).small().weak());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Only an action that is actually available gets the accent colour;
+                    // a faded gold button reads as broken rather than unavailable.
+                    let button = if ready {
+                        theme::primary_button(p, "▶  Play")
+                    } else {
+                        egui::Button::new("▶  Play")
+                    };
+                    let play = ui.add_enabled(ready, button.min_size(egui::vec2(104.0, 38.0)));
+                    if play.clicked() {
+                        self.launch(ctx, which);
+                    }
+                    if self.session.is_none() {
+                        play.on_disabled_hover_text("Sign in first");
+                    }
+                });
+            });
+        });
+    }
+
     fn settings_pane(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
         let mut changed = false;
 
-        ui.add_space(6.0);
-        ui.heading("Settings");
-        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Back").clicked() {
+                self.show_settings = false;
+            }
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Settings").heading().color(p.text));
+        });
+        ui.add_space(12.0);
 
-        changed |= ui
-            .checkbox(
-                &mut self.config.close_after_launch,
-                "Close the launcher after starting a game",
+        theme::section_label(ui, "General");
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            changed |= ui
+                .checkbox(
+                    &mut self.config.close_after_launch,
+                    "Close the launcher after starting a game",
+                )
+                .changed();
+        });
+        ui.add_space(14.0);
+
+        theme::section_label(ui, "Clients");
+        ui.label(
+            egui::RichText::new(
+                "Launch wrappers run the game through another command. Use %command% \
+                 where the game's own command should go; without it, the wrapper is \
+                 used as a prefix.",
             )
-            .changed();
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
 
-        ui.add_space(10.0);
-        ui.label("RuneLite jar (leave empty to download automatically)");
-        changed |= optional_text(ui, "runelite_jar", &mut self.config.runelite_custom_jar);
-
-        ui.add_space(10.0);
-        ui.label("RS3 config URI (leave empty for the default)");
-        changed |= optional_text(ui, "rs3_config", &mut self.config.rs3_config_uri);
-
-        ui.add_space(10.0);
-        ui.label("Launch command wrappers — use %command% for the real command");
-        for (label, id, value) in [
-            (
-                "RuneLite",
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            client_heading(ui, Client::RuneLite);
+            changed |= field(
+                ui,
+                "Custom RuneLite jar",
+                "runelite_jar",
+                &mut self.config.runelite_custom_jar,
+                "Empty — download and update automatically",
+            );
+            changed |= field(
+                ui,
+                "Launch wrapper",
                 "wrap_rl",
                 &mut self.config.runelite_launch_command,
-            ),
-            ("RS3", "wrap_rs3", &mut self.config.rs3_launch_command),
-            (
-                "Old School",
+                "e.g. gamemoderun %command%",
+            );
+        });
+        ui.add_space(6.0);
+
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            client_heading(ui, Client::Rs3);
+            changed |= field(
+                ui,
+                "Config URI",
+                "rs3_config",
+                &mut self.config.rs3_config_uri,
+                crate::clients::rs3::DEFAULT_CONFIG_URI,
+            );
+            changed |= field(
+                ui,
+                "Launch wrapper",
+                "wrap_rs3",
+                &mut self.config.rs3_launch_command,
+                "e.g. gamemoderun %command%",
+            );
+        });
+        ui.add_space(6.0);
+
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            client_heading(ui, Client::Osrs);
+            changed |= field(
+                ui,
+                "Launch wrapper",
                 "wrap_osrs",
                 &mut self.config.osrs_launch_command,
-            ),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(format!("{label}:"));
-                changed |= optional_text(ui, id, value);
-            });
-        }
-
-        ui.add_space(14.0);
-        if ui.button("Back").clicked() {
-            self.show_settings = false;
-        }
+                "e.g. gamemoderun %command%",
+            );
+        });
 
         if changed {
             self.save_config();
         }
     }
 
-    fn log_pane(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+    /// One line at the bottom: what the launcher last did, and a toggle for the full log.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        let last = self.log.snapshot().pop().unwrap_or_default();
+        let is_error = last.starts_with("error:");
+
         ui.horizontal(|ui| {
-            ui.label("Log");
             if self.is_busy() {
                 ui.spinner();
+            } else {
+                let color = if is_error {
+                    p.danger
+                } else if self.session.is_some() {
+                    p.success
+                } else {
+                    p.muted
+                };
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, color);
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let toggle = if self.show_log {
+                    "Hide log"
+                } else {
+                    "Show log"
+                };
+                if ui
+                    .add(egui::Button::new(egui::RichText::new(toggle).small()).frame(false))
+                    .clicked()
+                {
+                    self.show_log = !self.show_log;
+                }
+
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = egui::RichText::new(last).small();
+                    let text = if is_error {
+                        text.color(p.danger)
+                    } else {
+                        text.weak()
+                    };
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            });
         });
+    }
+
+    fn log_pane(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
                 for line in self.log.snapshot() {
-                    ui.monospace(line);
+                    let color = if line.starts_with("error:") {
+                        p.danger
+                    } else {
+                        p.muted
+                    };
+                    ui.label(egui::RichText::new(line).monospace().color(color));
                 }
             });
     }
 }
 
-/// A text field bound to an `Option<String>`, where empty means `None`.
-fn optional_text(ui: &mut egui::Ui, id: &str, value: &mut Option<String>) -> bool {
+/// A client's name, heading its block of settings.
+fn client_heading(ui: &mut egui::Ui, which: Client) {
+    let p = theme::palette(ui);
+    ui.label(
+        egui::RichText::new(which.title())
+            .text_style(theme::title_style())
+            .color(p.text),
+    );
+    ui.add_space(2.0);
+}
+
+/// A labelled text field bound to an `Option<String>`, where empty means `None`.
+fn field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut Option<String>, hint: &str) -> bool {
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(label).small().weak());
     let mut text = value.clone().unwrap_or_default();
     let response = ui.add(
         egui::TextEdit::singleline(&mut text)
             .id_salt(id)
+            .hint_text(hint.to_owned())
+            .margin(egui::Margin::symmetric(10, 7))
             .desired_width(f32::INFINITY),
     );
     if response.changed() {
