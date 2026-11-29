@@ -52,11 +52,25 @@ pub fn create_session(client: &reqwest::blocking::Client, id_token: &IdToken) ->
     Ok(parsed.session_id)
 }
 
+/// The game session was rejected by Jagex: it has lapsed, and the only way back is to
+/// sign in again. Kept as its own type so callers can tell it apart from a network error
+/// with `downcast_ref` and only discard the stored session when it is really dead.
+#[derive(Debug)]
+pub struct SessionExpired;
+
+impl std::fmt::Display for SessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the game session has expired — please sign in again")
+    }
+}
+
+impl std::error::Error for SessionExpired {}
+
 /// Lists the characters reachable with a session id.
 ///
 /// A `401` here means the session has lapsed and the user has to log in again; that is
-/// reported distinctly so callers can clear the stored session rather than show a generic
-/// network error.
+/// reported as [`SessionExpired`] so callers can clear the stored session rather than
+/// show a generic network error.
 pub fn fetch_accounts(
     client: &reqwest::blocking::Client,
     session_id: &str,
@@ -71,7 +85,7 @@ pub fn fetch_accounts(
     let status = response.status();
     let body = response.text().unwrap_or_default();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        bail!("the game session has expired — please log in again");
+        return Err(SessionExpired.into());
     }
     if !status.is_success() {
         bail!("character list request returned {status}: {}", body.trim());

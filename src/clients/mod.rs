@@ -107,6 +107,29 @@ pub fn refresh_tokens_if_needed(
     Ok(true)
 }
 
+/// Checks a Jagex account's game session is still accepted, refreshing its character list.
+///
+/// The session id is handed to the game as-is, and nothing else notices when Jagex stops
+/// accepting it: the client starts, then fails at its own login screen with a bare
+/// "failed to log in". Asking for the character list first catches that here, where the
+/// user can be told to sign in again. A [`SessionExpired`] error is passed through for the
+/// caller to act on.
+///
+/// Legacy accounts have no game session, so they are left alone.
+///
+/// [`SessionExpired`]: crate::auth::session::SessionExpired
+pub fn check_game_session(session: &mut Session, client: &reqwest::blocking::Client) -> Result<()> {
+    let AccountSession::Jagex {
+        session_id,
+        accounts,
+    } = &mut session.account
+    else {
+        return Ok(());
+    };
+    *accounts = crate::auth::session::fetch_accounts(client, session_id)?;
+    Ok(())
+}
+
 /// A command to run, before the user's optional wrapper is applied.
 pub struct Launch {
     pub program: PathBuf,
