@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use crate::auth::session::SessionExpired;
 use crate::clients::{self, JxEnv};
 use crate::log::Log;
 use crate::store::{Config, Session};
@@ -179,13 +180,16 @@ impl App {
                     log.info("character list refreshed");
                     let _ = tx.send(Event::SessionRefreshed(Box::new(session)));
                 }
-                Err(e) => {
+                Err(e) if e.downcast_ref::<SessionExpired>().is_some() => {
                     // A lapsed session is not an error to shrug at — it means the stored
                     // credentials are useless and the user has to sign in again.
                     log.error(format!("{e:#}"));
                     Session::clear()?;
                     let _ = tx.send(Event::LoggedOut);
                 }
+                // Anything else (offline, Jagex having a bad minute) says nothing about
+                // the session itself, so keep it rather than signing the user out.
+                Err(e) => return Err(e),
             }
             Ok(())
         });
@@ -210,6 +214,21 @@ impl App {
             if clients::refresh_tokens_if_needed(&mut session, &client, log)? {
                 let _ = tx.send(Event::SessionRefreshed(Box::new(session.clone())));
             }
+
+            // A Jagex account hands over its game session instead, which can lapse while
+            // the launcher still looks signed in. Starting the game with a dead one only
+            // gets "failed to log in" at the client's login screen, so check it first.
+            if let Err(e) = clients::check_game_session(&mut session, &client) {
+                if e.downcast_ref::<SessionExpired>().is_some() {
+                    Session::clear()?;
+                    let _ = tx.send(Event::LoggedOut);
+                    anyhow::bail!("your game session has expired — sign in again, then press Play");
+                }
+                return Err(e.context("could not check the game session with Jagex"));
+            }
+            session.selected_character = Some(character.clone());
+            session.save()?;
+            let _ = tx.send(Event::SessionRefreshed(Box::new(session.clone())));
 
             let jx = JxEnv::for_character(&session, &character)?;
 
