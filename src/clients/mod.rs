@@ -118,10 +118,7 @@ pub fn refresh_tokens_if_needed(
 /// Legacy accounts have no game session, so they are left alone.
 ///
 /// [`SessionExpired`]: crate::auth::session::SessionExpired
-pub fn check_game_session(
-    session: &mut Session,
-    client: &reqwest::blocking::Client,
-) -> Result<()> {
+pub fn check_game_session(session: &mut Session, client: &reqwest::blocking::Client) -> Result<()> {
     let AccountSession::Jagex {
         session_id,
         accounts,
