@@ -86,6 +86,8 @@ pub struct Config {
     pub runelite_launch_command: Option<String>,
     pub rs3_launch_command: Option<String>,
     pub osrs_launch_command: Option<String>,
+    /// Overrides the apt repository root the RS3 Linux client is downloaded from.
+    pub rs3_package_repo: Option<String>,
     /// Overrides the default RS3 `--configURI`.
     pub rs3_config_uri: Option<String>,
     /// Hide the launcher window after a successful launch.

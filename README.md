@@ -87,6 +87,9 @@ than in your real home. Deleting `session.json` signs you out.
 ## Settings
 
 - **RuneLite jar** — use your own jar instead of downloading one.
+- **RS3 package repository** — the apt repository the RS3 Linux client is downloaded
+  from. Defaults to Jagex's `content.runescape.com/downloads/ubuntu/`; change it if Jagex
+  move the client.
 - **RS3 config URI** — override the default `jav_config.ws`.
 - **Launch command wrappers** — e.g. `gamemoderun %command%`. `%command%` is replaced by
   the real command; without it, your command is used as a prefix.

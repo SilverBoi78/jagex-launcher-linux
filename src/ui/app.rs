@@ -259,7 +259,12 @@ impl App {
                     config.runelite_launch_command.clone(),
                 ),
                 Client::Rs3 => (
-                    clients::rs3::prepare(&client, config.rs3_config_uri.as_deref(), log)?,
+                    clients::rs3::prepare(
+                        &client,
+                        config.rs3_package_repo.as_deref(),
+                        config.rs3_config_uri.as_deref(),
+                        log,
+                    )?,
                     config.rs3_launch_command.clone(),
                 ),
                 Client::Osrs => (
@@ -610,6 +615,13 @@ impl App {
         theme::card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             client_heading(ui, Client::Rs3);
+            changed |= field(
+                ui,
+                "Package repository",
+                "rs3_repo",
+                &mut self.config.rs3_package_repo,
+                crate::clients::rs3::DEFAULT_PACKAGE_REPO,
+            );
             changed |= field(
                 ui,
                 "Config URI",
