@@ -9,7 +9,8 @@ use super::{Launch, download, write_file};
 use crate::log::Log;
 use crate::paths;
 
-const CONTENT_URL: &str = "https://content.runescape.com/downloads/ubuntu/";
+/// Root of Jagex's apt repository. Overridable in settings, in case Jagex move it.
+pub const DEFAULT_PACKAGE_REPO: &str = "https://content.runescape.com/downloads/ubuntu/";
 const PACKAGES_PATH: &str = "dists/trusty/non-free/binary-amd64/Packages";
 
 pub const DEFAULT_CONFIG_URI: &str = "https://www.runescape.com/k=5/l=0/jav_config.ws";
@@ -110,14 +111,26 @@ fn installed_hash_path() -> Result<PathBuf> {
     Ok(paths::data_dir()?.join("rs3_hash"))
 }
 
+/// Resolves the repository root to use: the user's override if set, else the default.
+///
+/// Always ends in `/`, since the index and package paths are joined straight onto it.
+fn package_repo(repo: Option<&str>) -> String {
+    let repo = repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PACKAGE_REPO);
+    format!("{}/", repo.trim_end_matches('/'))
+}
+
 /// Ensures the RS3 binary is present and current.
-fn ensure_binary(client: &reqwest::blocking::Client, log: &Log) -> Result<PathBuf> {
+fn ensure_binary(client: &reqwest::blocking::Client, repo: &str, log: &Log) -> Result<PathBuf> {
     let binary = binary_path()?;
     let hash_file = installed_hash_path()?;
     let installed_hash = std::fs::read_to_string(&hash_file).ok();
 
+    let index_url = format!("{repo}{PACKAGES_PATH}");
     let index = client
-        .get(format!("{CONTENT_URL}{PACKAGES_PATH}"))
+        .get(&index_url)
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.text());
@@ -130,7 +143,18 @@ fn ensure_binary(client: &reqwest::blocking::Client, log: &Log) -> Result<PathBu
             ));
             return Ok(binary);
         }
-        Err(e) => return Err(e).context("could not fetch the RS3 package index"),
+        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+            bail!(
+                "Jagex's RS3 Linux download is unavailable ({index_url} returned 404). \
+                 This is on Jagex's side, not the launcher's. If they publish it at a new \
+                 address, set it under Settings → RuneScape 3 → Package repository."
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("could not fetch the RS3 package index from {index_url}")
+            });
+        }
     };
 
     if installed_hash.as_deref() == Some(entry.sha256.as_str()) && binary.is_file() {
@@ -140,7 +164,7 @@ fn ensure_binary(client: &reqwest::blocking::Client, log: &Log) -> Result<PathBu
 
     let deb = download(
         client,
-        &format!("{CONTENT_URL}{}", entry.filename),
+        &format!("{repo}{}", entry.filename),
         "the RS3 client",
         Some(entry.size),
         log,
@@ -174,10 +198,11 @@ fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
 /// Prepares the RS3 launch command.
 pub fn prepare(
     client: &reqwest::blocking::Client,
+    package_repo_override: Option<&str>,
     config_uri: Option<&str>,
     log: &Log,
 ) -> Result<Launch> {
-    let binary = ensure_binary(client, log)?;
+    let binary = ensure_binary(client, &package_repo(package_repo_override), log)?;
     let home = paths::data_dir()?;
     let config_uri = config_uri
         .map(str::trim)
@@ -247,6 +272,21 @@ Description: RuneScape Game Client
         assert!(parse_packages("Package: x\nVersion: 1\n").is_err());
         assert!(parse_packages("Filename: a.deb\nSHA256: abc\n").is_err());
         assert!(parse_packages("Filename: a.deb\nSize: notanumber\nSHA256: abc\n").is_err());
+    }
+
+    #[test]
+    fn package_repo_override_is_normalised() {
+        assert_eq!(package_repo(None), DEFAULT_PACKAGE_REPO);
+        assert_eq!(package_repo(Some("   ")), DEFAULT_PACKAGE_REPO);
+        // with or without a trailing slash, the index path joins on cleanly
+        assert_eq!(
+            package_repo(Some("https://mirror.example/rs")),
+            "https://mirror.example/rs/"
+        );
+        assert_eq!(
+            package_repo(Some(" https://mirror.example/rs/ ")),
+            "https://mirror.example/rs/"
+        );
     }
 
     #[test]
